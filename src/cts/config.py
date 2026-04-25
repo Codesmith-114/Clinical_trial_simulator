@@ -75,10 +75,10 @@ class TrialConfig(BaseModel):
     stage2: StageConfig = Field(
         default_factory=lambda: StageConfig(
             name="stage2",
-            cohort_size=30,
-            max_weeks=20,
-            max_adverse_events=6,
-            max_budget=450000,
+            cohort_size=100,
+            max_weeks=52, # 1 Year
+            max_adverse_events=15,
+            max_budget=2000000,
             event_rates=EventRates(adverse_event_prob=0.03, serious_adverse_event_prob=0.004, dropout_prob=0.02),
             promotion_mean_reward=0.35,
         )
@@ -86,10 +86,10 @@ class TrialConfig(BaseModel):
     stage3: StageConfig = Field(
         default_factory=lambda: StageConfig(
             name="stage3",
-            cohort_size=60,
-            max_weeks=24,
-            max_adverse_events=10,
-            max_budget=900000,
+            cohort_size=500,
+            max_weeks=156, # 3 Years
+            max_adverse_events=40,
+            max_budget=15000000,
             event_rates=EventRates(adverse_event_prob=0.05, serious_adverse_event_prob=0.007, dropout_prob=0.03),
             promotion_mean_reward=0.45,
         )

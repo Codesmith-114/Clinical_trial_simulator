@@ -12,6 +12,8 @@ src/cts/agents/__init__.py
 src/cts/agents/fda_reviewer.py
 src/cts/curriculum/__init__.py
 src/cts/curriculum/scheduler.py
+src/cts/data/__init__.py
+src/cts/data/priors.py
 src/cts/environment/__init__.py
 src/cts/environment/event_engine.py
 src/cts/environment/models.py

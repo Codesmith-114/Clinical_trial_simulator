@@ -1,5 +1,5 @@
-from __future__ import annotations
-
+import os
+import sys
 import argparse
 import ast
 import json
@@ -9,11 +9,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+# Ensure local src is prioritized
+root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(root, "src"))
+sys.path.insert(0, root)
+for mod in list(sys.modules.keys()):
+    if mod.startswith("cts"):
+        del sys.modules[mod]
+
 from cts.config import default_config
-from cts.environment.models import Action, ActionType, TrialState
+from cts.environment.models import (
+    Action, ActionType, TrialState, ManagerGoal, 
+    ReactionSeverity, ProgramPhase, StepResult, PatientStatus
+)
 from cts.environment.trial_env import TrialEnv
-from cts.policy import ACTION_LIBRARY, LinearPolicy, feature_vector, init_zero_policy, save_policy_checkpoint
+from cts.policy import (
+    ACTION_LIBRARY, LinearPolicy, feature_vector, 
+    init_zero_policy, save_policy_checkpoint, HierarchicalPolicy
+)
 from cts.rewards.verifiers import reward_breakdown
+from cts.data.database import TrialDatabase
 
 
 @dataclass
@@ -53,15 +68,17 @@ def _load_config_file(path: str) -> dict[str, Any]:
 
 
 def _state_to_prompt(state: TrialState) -> str:
+    tmf_summary = f"Audit Violations: {len(state.tmf.audit_logs)}, Readiness: {state.tmf.regulatory_submission_readiness:.2f}"
+    feedback_str = " | ".join(state.patient_feedback[:3]) if state.patient_feedback else "No feedback."
     return (
-        "You are a clinical trial coordinator. "
-        "Return JSON only with keys action_type and magnitude.\n"
-        "Allowed action_type values: recruit, adjust_dose, hold_enrollment, file_interim_report, implement_amendment, noop.\n"
-        f"State: week={state.week}, enrolled={state.enrolled}, active={state.active}, completed={state.completed}, "
-        f"adverse_events={state.adverse_events}, serious_adverse_events={state.serious_adverse_events}, "
-        f"budget_spent={state.budget_spent:.2f}, dose_level={state.dose_level:.3f}, "
-        f"efficacy_signal={state.efficacy_signal:.3f}, recruitment_hold={int(state.recruitment_hold)}, "
-        f"fda_flag={state.fda_flag}, fda_sentiment={state.fda_sentiment:.3f}."
+        "You are a clinical trial coordinator managing a multi-year Integrated Clinical Program (ICP).\n"
+        "Return JSON only with keys action_type, magnitude, and message.\n"
+        "Allowed action_type values: recruit, adjust_dose, hold_enrollment, file_interim_report, implement_amendment, probe, provide_incentive, noop.\n"
+        f"State: phase={state.current_phase.value}, week={state.week}, enrolled={state.enrolled}, active={state.active}, "
+        f"serious_adverse_events={state.serious_adverse_events}, budget={state.budget_spent:.0f}, "
+        f"efficacy={state.efficacy_signal:.3f}, fda={state.fda_flag}, "
+        f"TMF: {tmf_summary}, "
+        f"Feedback: {feedback_str}"
     )
 
 
@@ -176,7 +193,14 @@ def _build_prompt_dataset(num_samples: int, seed: int) -> list[dict[str, str]]:
     return dataset
 
 
-def _rollout_episode(policy: LinearPolicy, seed: int) -> EpisodeRollout:
+@dataclass
+class HierarchicalEpisodeRollout:
+    total_reward: float
+    transitions: list[Transition]
+    goal_transitions: list[Transition]  # Manager transitions
+
+
+def _rollout_hierarchical_episode(policy: HierarchicalPolicy, seed: int, use_her: bool = True) -> HierarchicalEpisodeRollout:
     cfg = default_config()
     env = TrialEnv(cfg)
     reset = env.reset(seed=seed)
@@ -185,27 +209,52 @@ def _rollout_episode(policy: LinearPolicy, seed: int) -> EpisodeRollout:
 
     total_reward = 0.0
     transitions: list[Transition] = []
+    goal_transitions: list[Transition] = []
 
-    for _ in range(cfg.stage_config.max_weeks):
-        features = feature_vector(state, cfg)
-        action_index = policy.select_index(features, rng, stochastic=True)
-        action_template = ACTION_LIBRARY[action_index]
-        action = Action(type=action_template.action_type, magnitude=action_template.magnitude)
+    current_goal = ManagerGoal.RECRUIT_PHASE
+    
+    result = None
+    week = 0
+    while True:
+        # Manager selects goal every 4 weeks
+        if week % 4 == 0:
+            features = feature_vector(state, cfg)
+            current_goal = policy.select_goal(state, cfg, rng)
+            goal_idx = list(ManagerGoal).index(current_goal)
+            goal_transitions.append(Transition(features=features, action_index=goal_idx))
+
+        # Worker selects action conditioned on goal
+        worker_features = feature_vector(state, cfg)
+        action = policy.select_action(state, cfg, rng, current_goal)
+        action_idx = ACTION_LIBRARY.index(next(a for a in ACTION_LIBRARY if a.action_type == action.type and a.magnitude == action.magnitude))
+        
         result = env.step(action)
-
-        rb = reward_breakdown(cfg.reward_weights, state, action, result.state)
-        step_reward = rb["total"] + result.info["validation"]["penalty"]
+        rb = reward_breakdown(env.config.reward_weights, state, action, result.state)
+        
+        # Hierarchical Reward Adjustment
+        goal_reward = 0.0
+        if current_goal == ManagerGoal.RECRUIT_PHASE:
+            goal_reward = (result.state.enrolled - state.enrolled) * 0.1
+        elif current_goal == ManagerGoal.REGULATORY_SUBMISSION:
+            goal_reward = 0.5 if result.state.current_phase == "marketed" else 0.0
+            
+        step_reward = rb["total"] + result.info.get("validation", {}).get("penalty", 0.0) + goal_reward
         total_reward += step_reward
 
-        transitions.append(Transition(features=features, action_index=action_index))
+        transitions.append(Transition(features=worker_features, action_index=action_idx))
         state = result.state
+        week += 1
+        
         if result.terminated or result.truncated:
+            if use_her and result.terminated and result.info.get("termination_reason") == "success":
+                for gt in goal_transitions:
+                    gt.action_index = list(ManagerGoal).index(ManagerGoal.STABILIZATION)
             break
 
-    return EpisodeRollout(total_reward=total_reward, transitions=transitions)
+    return HierarchicalEpisodeRollout(total_reward=total_reward, transitions=transitions, goal_transitions=goal_transitions)
 
 
-def _update_policy_grpo(policy: LinearPolicy, rollouts: list[EpisodeRollout], learning_rate: float) -> None:
+def _update_hierarchical_policy_grpo(policy: HierarchicalPolicy, rollouts: list[HierarchicalEpisodeRollout], learning_rate: float) -> None:
     if not rollouts:
         return
 
@@ -215,13 +264,32 @@ def _update_policy_grpo(policy: LinearPolicy, rollouts: list[EpisodeRollout], le
         advantage = rollout.total_reward - baseline
         if abs(advantage) < 1e-12:
             continue
-        for transition in rollout.transitions:
-            probs = policy.probabilities(transition.features)
+            
+        # Update Manager
+        for transition in rollout.goal_transitions:
+            probs = policy.manager.probabilities(transition.features)
+            for goal_idx, prob in enumerate(probs):
+                coeff = (1.0 if goal_idx == transition.action_index else 0.0) - prob
+                for f_idx, f_val in enumerate(transition.features):
+                    policy.manager.weights[goal_idx][f_idx] += learning_rate * advantage * coeff * f_val
+                    
+        # Update Workers (each rollout might use different workers, but here we update all based on the transitions)
+        # In this simplified HRL, all worker transitions in the rollout contribute to the advantage.
+        for i, transition in enumerate(rollout.transitions):
+            # We need to know which goal was active at this transition to update the right worker.
+            # Goals change every 4 weeks.
+            goal_idx = rollout.goal_transitions[i // 4].action_index
+            goal = list(ManagerGoal)[goal_idx]
+            worker_policy = policy.worker[goal]
+            
+            probs = worker_policy.probabilities(transition.features)
             for action_idx, prob in enumerate(probs):
                 coeff = (1.0 if action_idx == transition.action_index else 0.0) - prob
-                for feature_idx, feature_value in enumerate(transition.features):
-                    policy.weights[action_idx][feature_idx] += learning_rate * advantage * coeff * feature_value
+                for f_idx, f_val in enumerate(transition.features):
+                    worker_policy.weights[action_idx][f_idx] += learning_rate * advantage * coeff * f_val
 
+
+from cts.policy import HierarchicalPolicy, init_hierarchical_policy
 
 def train_lightweight_grpo(config_path: str, output_path: str | None = None, max_steps_override: int | None = None) -> str:
     cfg_dict = _load_config_file(config_path)
@@ -237,22 +305,40 @@ def train_lightweight_grpo(config_path: str, output_path: str | None = None, max
     checkpoints_dir = Path(str(cfg_dict.get("checkpoints_dir", "artifacts/policy/checkpoints")))
     checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
-    policy = init_zero_policy()
+    policy = init_hierarchical_policy()
     rng = random.Random(seed)
+    db = TrialDatabase() # Default artifacts/trial_data.db
 
     reward_history: list[float] = []
     best_window_mean: float | None = None
 
+    goal_counts: dict[str, int] = {g.value: 0 for g in ManagerGoal}
+    
     for step in range(1, max_steps + 1):
-        step_rollouts = [_rollout_episode(policy, seed=rng.randint(0, 2_000_000_000)) for _ in range(group_size)]
-        _update_policy_grpo(policy, step_rollouts, learning_rate)
+        step_rollouts = [_rollout_hierarchical_episode(policy, seed=rng.randint(0, 2_000_000_000)) for _ in range(group_size)]
+        _update_hierarchical_policy_grpo(policy, step_rollouts, learning_rate)
+
+        for r in step_rollouts:
+            for gt in r.goal_transitions:
+                goal_name = list(ManagerGoal)[gt.action_index].value
+                goal_counts[goal_name] += 1
 
         mean_reward = sum(r.total_reward for r in step_rollouts) / len(step_rollouts)
         reward_history.append(mean_reward)
 
         if step % checkpoint_every == 0:
             ckpt_path = checkpoints_dir / f"step_{step:05d}.json"
-            save_policy_checkpoint(policy, str(ckpt_path), metadata={"step": step, "mean_reward": mean_reward})
+            goal_dist = {k: v / sum(goal_counts.values()) for k, v in goal_counts.items()}
+            save_policy_checkpoint(
+                policy, 
+                str(ckpt_path), 
+                metadata={
+                    "step": step, 
+                    "mean_reward": mean_reward,
+                    "goal_distribution": goal_dist
+                }
+            )
+            db.log_training_metric(step, mean_reward, goal_dist)
             print(f"[checkpoint] step={step} mean_reward={mean_reward:.4f} path={ckpt_path}")
 
         if step >= early_stop_window:
